@@ -1,0 +1,262 @@
+"""CLI for GM ACDelco E78 full flash read/write/clone via SAE J2534 + KernelMPC5566.
+
+Licensed under the GNU General Public License v3.0 (GPL-3.0). See LICENSE.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+from .protocol import (
+    BOOTLOADER_BLOCK_IDS,
+    DEFAULT_KERNEL_PATH,
+    FLASH_BLOCKS,
+    FLASH_SIZE,
+    NVRAM_BLOCK_IDS,
+    E78Flasher,
+    hash_block,
+)
+from .transport import E78IsoTpTransport
+
+KERNEL_RELEASE_API = "https://api.github.com/repos/FL0WL0W/KernelMPC5566/releases/latest"
+
+
+def _fmt_shadow_summary(shadow: bytes) -> str:
+    pwd = shadow[0x1E0:0x1E8]
+    nvsc = shadow[0x1E8:0x1EC]
+    return (
+        f"  Shadow 0x00FFFDE0 (NVPWD / BAM password): {pwd.hex(' ').upper()}\n"
+        f"  Shadow 0x00FFFDE8 (NVSC censorship word): {nvsc.hex(' ').upper()}"
+    )
+
+
+def _open_transport(args: argparse.Namespace) -> E78IsoTpTransport:
+    return E78IsoTpTransport(
+        baud=args.baud,
+        stmin_floor_ms=args.stmin_floor,
+        dll_path=args.dll,
+    )
+
+
+def cmd_fetch_kernel(args: argparse.Namespace) -> int:
+    dst = Path(args.output)
+    req = urllib.request.Request(KERNEL_RELEASE_API, headers={"User-Agent": "e78-j2534-flasher"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        rel = json.loads(resp.read().decode("utf-8"))
+    tag = rel.get("tag_name", "unknown")
+    asset = next((a for a in rel.get("assets", []) if a.get("name") == "Kernel-E78.bin"), None)
+    if asset is None:
+        print(f"ERROR: No Kernel-E78.bin asset found in release {tag}", file=sys.stderr)
+        return 1
+    url = asset["browser_download_url"]
+    print(f"Downloading Kernel-E78.bin ({tag}) from {url}...")
+    dl_req = urllib.request.Request(url, headers={"User-Agent": "e78-j2534-flasher"})
+    with urllib.request.urlopen(dl_req, timeout=30) as resp:
+        data = resp.read()
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_bytes(data)
+    print(f"Saved {dst} ({len(data)} bytes, sha256={hashlib.sha256(data).hexdigest()})")
+    return 0
+
+
+def cmd_probe(args: argparse.Namespace) -> int:
+    with _open_transport(args) as tr:
+        f = E78Flasher(tr)
+        info = f.probe()
+        print(f"Battery Voltage : {info['vbatt_v']:.2f} V")
+        print(f"Kernel Running  : {info['kernel_running']}")
+        print(f"OSID (1A C9)    : {info['osid']}")
+        print(f"VIN  (1A 90)    : {info['vin']}")
+        print(f"Seed ({len(info['seed'])} B)      : {info['seed'].hex(' ').upper()}")
+        if info["already_unlocked"]:
+            print("Security State  : ALREADY UNLOCKED (seed = 00..00)")
+        else:
+            print(f"Computed L1 Key : {info['key'].hex(' ').upper()}")
+    return 0
+
+
+def cmd_unlock(args: argparse.Namespace) -> int:
+    with _open_transport(args) as tr:
+        f = E78Flasher(tr)
+        print(f"Battery Voltage: {f.vbatt_v():.2f} V")
+        f.unlock()
+    return 0
+
+
+def cmd_dump(args: argparse.Namespace) -> int:
+    out_path = Path(args.output)
+    shadow_path = Path(args.shadow) if args.shadow else out_path.with_suffix(".shadow.bin")
+
+    with _open_transport(args) as tr:
+        f = E78Flasher(tr)
+        print(f"Battery Voltage: {f.vbatt_v():.2f} V")
+        f.boot_kernel(Path(args.kernel))
+
+        print("Reading 1 KiB Shadow Flash (0x00FFFC00..0x00FFFFFF)...")
+        shadow = f.read_shadow()
+        shadow_path.parent.mkdir(parents=True, exist_ok=True)
+        shadow_path.write_bytes(shadow)
+        print(f"Saved Shadow Flash -> {shadow_path} ({len(shadow)} bytes)")
+        print(_fmt_shadow_summary(shadow))
+
+        print("Requesting 28-block SHA-256 inventory (31 01 FF 00)...")
+        inv = f.inventory()
+        print(f"Inventory received: {len(inv)} blocks.")
+
+        print("Streaming full 3 MiB Internal Flash (0x000000..0x2FFFFF)...")
+        t0 = time.monotonic()
+        last_pct = -1
+
+        def on_prog(done: int, total: int) -> None:
+            nonlocal last_pct
+            pct = (done * 100) // total
+            if pct >= last_pct + 5 or done == total:
+                last_pct = pct
+                dt = max(0.01, time.monotonic() - t0)
+                kbps = (done / 1024.0) / dt
+                print(f"  {pct:3d}% ({done // 1024:4d}/{total // 1024} KiB) - {kbps:.1f} KiB/s", flush=True)
+
+        data = f.read_flash(0, FLASH_SIZE, progress=on_prog)
+        dt = time.monotonic() - t0
+        print(f"Read complete in {dt:.1f} s ({len(data)} bytes). Verifying 28/28 block hashes...")
+
+        bad = []
+        for b in inv:
+            local_h = hash_block(b.address, data[b.address : b.address + b.length])
+            if local_h != b.sha256:
+                bad.append(b.block_id)
+                print(f"  HASH MISMATCH block {b.block_id:2d} (0x{b.address:06X})")
+        if bad:
+            print(f"ERROR: {len(bad)} block(s) failed SHA-256 verification: {bad}", file=sys.stderr)
+            return 2
+
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(data)
+        print(f"28/28 block SHA-256 hashes verified OK! Saved full dump -> {out_path}")
+        print("Power-cycle the ECU to exit SRAM kernel and return to normal mode.")
+    return 0
+
+
+def cmd_diff(args: argparse.Namespace) -> int:
+    img_path = Path(args.image)
+    image = img_path.read_bytes()
+    if len(image) != FLASH_SIZE:
+        print(f"ERROR: {img_path} is {len(image)} bytes (expected {FLASH_SIZE} bytes / 3 MiB)", file=sys.stderr)
+        return 2
+
+    block_names = {bid: name for bid, _, _, name in FLASH_BLOCKS}
+    with _open_transport(args) as tr:
+        f = E78Flasher(tr)
+        print(f"Battery Voltage: {f.vbatt_v():.2f} V")
+        f.boot_kernel(Path(args.kernel))
+        diffs = f.diff_image(image)
+        n_changed = sum(1 for _, _, ch in diffs if ch)
+        print(f"Comparing {img_path} against live ECU ({n_changed}/28 blocks differ):")
+        for b, want, changed in diffs:
+            if not changed and not args.all:
+                continue
+            tag = "DIFF" if changed else "SAME"
+            prot = ""
+            if b.block_id in BOOTLOADER_BLOCK_IDS:
+                prot = " [BOOTLOADER]"
+            elif b.block_id in NVRAM_BLOCK_IDS:
+                prot = " [NVRAM/IMMO]"
+            print(
+                f"  [{tag}] blk {b.block_id:2d} ({block_names.get(b.block_id, '?'):12s}) "
+                f"0x{b.address:06X}..0x{b.address + b.length - 1:06X}{prot} "
+                f"ecu={b.sha256.hex()[:12]} file={want.hex()[:12]}"
+            )
+    return 0
+
+
+def cmd_write(args: argparse.Namespace) -> int:
+    img_path = Path(args.image)
+    image = img_path.read_bytes()
+    if len(image) != FLASH_SIZE:
+        print(f"ERROR: {img_path} is {len(image)} bytes (expected {FLASH_SIZE} bytes / 3 MiB)", file=sys.stderr)
+        return 2
+
+    with _open_transport(args) as tr:
+        f = E78Flasher(tr)
+        f.boot_kernel(Path(args.kernel))
+
+        if args.save_shadow:
+            shadow = f.read_shadow()
+            sp = Path(args.save_shadow)
+            sp.parent.mkdir(parents=True, exist_ok=True)
+            sp.write_bytes(shadow)
+            print(f"Saved pre-flash Shadow Flash -> {sp}")
+            print(_fmt_shadow_summary(shadow))
+
+        dry_run = not args.yes
+        if dry_run:
+            print("=== DRY RUN (pass --yes to actually erase & program flash) ===")
+        f.write_image(
+            image,
+            clone_nvram=args.clone_nvram,
+            allow_bootloader=args.allow_bootloader,
+            min_vbatt_v=0.0 if args.ignore_vbatt else args.min_vbatt,
+            dry_run=dry_run,
+        )
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="python -m e78flash",
+        description="GM ACDelco E78 (MPC5566) full flash reader/writer via SAE J2534 + KernelMPC5566",
+    )
+    p.add_argument("--baud", type=int, default=500000, help="CAN baud rate (default: 500000)")
+    p.add_argument("--stmin-floor", type=int, default=0, help="Minimum ISO-TP CF delay in ms (default: 0)")
+    p.add_argument("--dll", default=None, help="Path to 32-bit J2534 PassThru DLL (auto-discovered if omitted)")
+    p.add_argument("--kernel", default=str(DEFAULT_KERNEL_PATH), help=f"Path to Kernel-E78.bin (default: {DEFAULT_KERNEL_PATH})")
+
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sfk = sub.add_parser("fetch-kernel", help="Download latest official Kernel-E78.bin from FL0WL0W/KernelMPC5566")
+    sfk.add_argument("--output", default=str(DEFAULT_KERNEL_PATH), help="Destination path (default: ./Kernel-E78.bin)")
+    sfk.set_defaults(func=cmd_fetch_kernel)
+
+    sp = sub.add_parser("probe", help="Read-only check: VBATT, OSID, VIN, 27 01 seed & computed key")
+    sp.set_defaults(func=cmd_probe)
+
+    su = sub.add_parser("unlock", help="Test Level 1 security unlock (27 01 -> 27 02) only")
+    su.set_defaults(func=cmd_unlock)
+
+    sd = sub.add_parser("dump", help="Boot kernel, dump 1 KiB Shadow Flash + full 3 MiB flash with SHA-256 verify")
+    sd.add_argument("output", help="Output path for 3 MiB .bin dump")
+    sd.add_argument("--shadow", default=None, help="Output path for 1 KiB Shadow Flash (default: <output>.shadow.bin)")
+    sd.set_defaults(func=cmd_dump)
+
+    sf = sub.add_parser("diff", help="Boot kernel and compare a 3 MiB .bin against live ECU block SHA-256 hashes")
+    sf.add_argument("image", help="3 MiB .bin image to compare")
+    sf.add_argument("--all", action="store_true", help="Show unchanged blocks too")
+    sf.set_defaults(func=cmd_diff)
+
+    sw = sub.add_parser("write", help="Diff-flash changed physical blocks of a 3 MiB .bin image (dry-run unless --yes)")
+    sw.add_argument("image", help="3 MiB .bin image to flash")
+    sw.add_argument("--clone-nvram", action="store_true", help="Also write NVRAM/Emulated EEPROM blocks 0 & 3 (for full ECU cloning)")
+    sw.add_argument("--allow-bootloader", action="store_true", help="DANGEROUS: also allow overwriting bootloader blocks 1 & 2")
+    sw.add_argument("--min-vbatt", type=float, default=11.8, help="Minimum battery voltage in V (default: 11.8)")
+    sw.add_argument("--ignore-vbatt", action="store_true", help="Skip minimum battery voltage check")
+    sw.add_argument("--save-shadow", default=None, help="Save pre-flash 1 KiB Shadow Flash to this path before writing")
+    sw.add_argument("--yes", action="store_true", help="Actually perform flash erase & write (without --yes, only shows dry-run plan)")
+    sw.set_defaults(func=cmd_write)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

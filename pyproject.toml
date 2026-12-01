@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "e78-j2534-flasher"
+version = "0.1.0"
+description = "GM ACDelco E78 (MPC5566) full flash reader/writer over SAE J2534 using FL0WL0W's KernelMPC5566"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "GPL-3.0-or-later" }
+dependencies = []
+
+[project.scripts]
+e78flash = "e78flash.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["e78flash*"]

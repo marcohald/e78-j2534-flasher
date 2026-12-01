@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+
+# Compiled bridge binary & vendor J2534 DLLs
+bridge/*.exe
+bridge/*.dll
+bridge/*.pdb
+
+# ECU dumps & downloaded kernel binary
+*.bin
+*.shadow.bin
+*.log
