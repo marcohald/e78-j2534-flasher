@@ -27,6 +27,83 @@ from .transport import E78IsoTpTransport
 KERNEL_RELEASE_API = "https://api.github.com/repos/FL0WL0W/KernelMPC5566/releases/latest"
 
 
+def _fmt_duration(seconds: float) -> str:
+    sec = max(0, int(round(seconds)))
+    mins, rem = divmod(sec, 60)
+    return f"{mins:02d}:{rem:02d}"
+
+
+class _ProgressBar:
+    """Zero-dependency CLI progress bar with live rate and ETA."""
+
+    def __init__(self, label: str, unit: str = "KiB", width: int = 28, stream=None) -> None:
+        self.label = label
+        self.unit = unit
+        self.width = width
+        self.stream = stream if stream is not None else sys.stdout
+        self.is_tty = bool(getattr(self.stream, "isatty", lambda: False)())
+        self.t0 = time.monotonic()
+        self._last_pct_logged = -10
+        self._finished = False
+        self._last_len = 0
+
+    def update(self, done: int, total: int) -> None:
+        if total <= 0:
+            return
+        done = min(done, total)
+        frac = done / total
+        pct = frac * 100.0
+        elapsed = max(0.001, time.monotonic() - self.t0)
+        is_done = done >= total
+
+        if not self.is_tty and not is_done:
+            if pct < self._last_pct_logged + 5.0:
+                return
+            self._last_pct_logged = int(pct // 5) * 5
+
+        filled = int(round(frac * self.width))
+        bar = "#" * filled + "-" * (self.width - filled)
+
+        if self.unit == "KiB":
+            done_u = done / 1024.0
+            total_u = total / 1024.0
+            rate = done_u / elapsed
+            if total_u >= 100.0:
+                qty = f"{done_u:6.1f}/{total_u:6.1f} KiB"
+            else:
+                qty = f"{done_u:5.1f}/{total_u:5.1f} KiB"
+            rate_str = f"{rate:5.1f} KiB/s"
+        else:
+            qty = f"{done:2d}/{total:2d} {self.unit}"
+            rate = done / elapsed
+            rate_str = f"{rate:4.1f} {self.unit}/s"
+
+        if is_done:
+            tail = f"Done in {_fmt_duration(elapsed)}"
+        elif done > 0:
+            eta = elapsed * (total - done) / done
+            tail = f"ETA {_fmt_duration(eta)}"
+        else:
+            tail = "ETA --:--"
+
+        line = f"  {self.label:<14s} [{bar}] {pct:5.1f}%  {qty}  {rate_str}  {tail}"
+        if self.is_tty:
+            pad = " " * max(0, self._last_len - len(line))
+            self.stream.write("\r" + line + pad + ("\n" if is_done else ""))
+            self._last_len = 0 if is_done else len(line)
+        else:
+            self.stream.write(line + "\n")
+        self.stream.flush()
+        if is_done:
+            self._finished = True
+
+    def finish(self) -> None:
+        if self.is_tty and not self._finished and self._last_len > 0:
+            self.stream.write("\n")
+            self.stream.flush()
+            self._finished = True
+
+
 def _fmt_shadow_summary(shadow: bytes) -> str:
     pwd = shadow[0x1E0:0x1E8]
     nvsc = shadow[0x1E8:0x1EC]
@@ -95,51 +172,53 @@ def cmd_dump(args: argparse.Namespace) -> int:
 
     with _open_transport(args) as tr:
         f = E78Flasher(tr)
-        print(f"Battery Voltage: {f.vbatt_v():.2f} V")
-        f.boot_kernel(Path(args.kernel))
+        print(f"Battery Voltage: {f.vbatt_v():.2f} V", flush=True)
 
-        print("Reading 1 KiB Shadow Flash (0x00FFFC00..0x00FFFFFF)...")
+        print("[1/4] Booting KernelMPC5566 into SRAM...", flush=True)
+        kbar = _ProgressBar("Kernel upload", unit="KiB")
+        try:
+            f.boot_kernel(Path(args.kernel), progress=kbar.update)
+        finally:
+            kbar.finish()
+
+        print("[2/4] Reading 1 KiB Shadow Flash (0x00FFFC00..0x00FFFFFF)...", flush=True)
         shadow = f.read_shadow()
         shadow_path.parent.mkdir(parents=True, exist_ok=True)
         shadow_path.write_bytes(shadow)
-        print(f"Saved Shadow Flash -> {shadow_path} ({len(shadow)} bytes)")
-        print(_fmt_shadow_summary(shadow))
+        print(f"Saved Shadow Flash -> {shadow_path} ({len(shadow)} bytes)", flush=True)
+        print(_fmt_shadow_summary(shadow), flush=True)
 
-        print("Requesting 28-block SHA-256 inventory (31 01 FF 00)...")
-        inv = f.inventory()
-        print(f"Inventory received: {len(inv)} blocks.")
+        print("[3/4] Requesting 28-block SHA-256 inventory (31 01 FF 00)...", flush=True)
+        ibar = _ProgressBar("Block hashes", unit="blocks")
+        try:
+            inv = f.inventory(progress=ibar.update)
+        finally:
+            ibar.finish()
 
-        print("Streaming full 3 MiB Internal Flash (0x000000..0x2FFFFF)...")
+        print("[4/4] Streaming full 3 MiB Internal Flash (0x000000..0x2FFFFF)...", flush=True)
         t0 = time.monotonic()
-        last_pct = -1
-
-        def on_prog(done: int, total: int) -> None:
-            nonlocal last_pct
-            pct = (done * 100) // total
-            if pct >= last_pct + 5 or done == total:
-                last_pct = pct
-                dt = max(0.01, time.monotonic() - t0)
-                kbps = (done / 1024.0) / dt
-                print(f"  {pct:3d}% ({done // 1024:4d}/{total // 1024} KiB) - {kbps:.1f} KiB/s", flush=True)
-
-        data = f.read_flash(0, FLASH_SIZE, progress=on_prog)
+        fbar = _ProgressBar("Flash dump", unit="KiB")
+        try:
+            data = f.read_flash(0, FLASH_SIZE, progress=fbar.update)
+        finally:
+            fbar.finish()
         dt = time.monotonic() - t0
-        print(f"Read complete in {dt:.1f} s ({len(data)} bytes). Verifying 28/28 block hashes...")
+        print(f"Read complete in {dt:.1f} s ({len(data)} bytes). Verifying 28/28 block hashes...", flush=True)
 
         bad = []
         for b in inv:
             local_h = hash_block(b.address, data[b.address : b.address + b.length])
             if local_h != b.sha256:
                 bad.append(b.block_id)
-                print(f"  HASH MISMATCH block {b.block_id:2d} (0x{b.address:06X})")
+                print(f"  HASH MISMATCH block {b.block_id:2d} (0x{b.address:06X})", flush=True)
         if bad:
             print(f"ERROR: {len(bad)} block(s) failed SHA-256 verification: {bad}", file=sys.stderr)
             return 2
 
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_bytes(data)
-        print(f"28/28 block SHA-256 hashes verified OK! Saved full dump -> {out_path}")
-        print("Power-cycle the ECU to exit SRAM kernel and return to normal mode.")
+        print(f"28/28 block SHA-256 hashes verified OK! Saved full dump -> {out_path}", flush=True)
+        print("Power-cycle the ECU to exit SRAM kernel and return to normal mode.", flush=True)
     return 0
 
 
@@ -153,9 +232,18 @@ def cmd_diff(args: argparse.Namespace) -> int:
     block_names = {bid: name for bid, _, _, name in FLASH_BLOCKS}
     with _open_transport(args) as tr:
         f = E78Flasher(tr)
-        print(f"Battery Voltage: {f.vbatt_v():.2f} V")
-        f.boot_kernel(Path(args.kernel))
-        diffs = f.diff_image(image)
+        print(f"Battery Voltage: {f.vbatt_v():.2f} V", flush=True)
+        kbar = _ProgressBar("Kernel upload", unit="KiB")
+        try:
+            f.boot_kernel(Path(args.kernel), progress=kbar.update)
+        finally:
+            kbar.finish()
+        ibar = _ProgressBar("Block hashes", unit="blocks")
+        try:
+            inv = f.inventory(progress=ibar.update)
+        finally:
+            ibar.finish()
+        diffs = f.diff_image(image, inv=inv)
         n_changed = sum(1 for _, _, ch in diffs if ch)
         print(f"Comparing {img_path} against live ECU ({n_changed}/28 blocks differ):")
         for b, want, changed in diffs:
@@ -184,7 +272,11 @@ def cmd_write(args: argparse.Namespace) -> int:
 
     with _open_transport(args) as tr:
         f = E78Flasher(tr)
-        f.boot_kernel(Path(args.kernel))
+        kbar = _ProgressBar("Kernel upload", unit="KiB")
+        try:
+            f.boot_kernel(Path(args.kernel), progress=kbar.update)
+        finally:
+            kbar.finish()
 
         if args.save_shadow:
             shadow = f.read_shadow()
@@ -197,13 +289,28 @@ def cmd_write(args: argparse.Namespace) -> int:
         dry_run = not args.yes
         if dry_run:
             print("=== DRY RUN (pass --yes to actually erase & program flash) ===")
-        f.write_image(
-            image,
-            clone_nvram=args.clone_nvram,
-            allow_bootloader=args.allow_bootloader,
-            min_vbatt_v=0.0 if args.ignore_vbatt else args.min_vbatt,
-            dry_run=dry_run,
-        )
+
+        active_bars: dict[int, _ProgressBar] = {}
+
+        def on_block_progress(bid: int, done: int, total: int) -> None:
+            bar = active_bars.get(bid)
+            if bar is None:
+                bar = _ProgressBar(f"Write blk {bid:02d}", unit="KiB")
+                active_bars[bid] = bar
+            bar.update(done, total)
+
+        try:
+            f.write_image(
+                image,
+                clone_nvram=args.clone_nvram,
+                allow_bootloader=args.allow_bootloader,
+                min_vbatt_v=0.0 if args.ignore_vbatt else args.min_vbatt,
+                dry_run=dry_run,
+                block_progress=on_block_progress,
+            )
+        finally:
+            for bar in active_bars.values():
+                bar.finish()
     return 0
 
 

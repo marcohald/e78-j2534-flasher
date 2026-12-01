@@ -201,7 +201,12 @@ class E78Flasher:
         time.sleep(0.15)
         self.tx.flush()
 
-    def upload_ram_bootloader(self, load_addr: int, data: bytes) -> None:
+    def upload_ram_bootloader(
+        self,
+        load_addr: int,
+        data: bytes,
+        progress: Callable[[int, int], None] | None = None,
+    ) -> None:
         """Upload raw binary into SRAM via stock E78 bootloader 0x34 / 0x36 framing."""
         block_size = 2042
         total_blocks = len(data) // block_size
@@ -228,12 +233,18 @@ class E78Flasher:
             off = i * block_size
             chunks.append((load_addr + off, data[off : off + block_size]))
 
+        sent_bytes = 0
+        total_bytes = len(data)
         for idx, (addr, chunk) in enumerate(chunks, 1):
             pkt = b"\x36\x00" + struct.pack(">I", addr) + chunk
             r36 = self.tx.request(pkt, timeout_ms=3000)
             if not r36 or r36[0] != 0x76:
                 raise ProtocolError(f"Bootloader 36 chunk {idx}/{len(chunks)} @0x{addr:08X} failed: {r36.hex(' ')}")
-            self.log(f"  Kernel upload {idx}/{len(chunks)} (0x{addr:08X}, {len(chunk)} B)")
+            sent_bytes += len(chunk)
+            if progress is not None:
+                progress(sent_bytes, total_bytes)
+            else:
+                self.log(f"  Kernel upload {idx}/{len(chunks)} (0x{addr:08X}, {len(chunk)} B)")
 
     def execute_ram(self, entry_addr: int) -> None:
         """Send 36 80 <entry_addr:4> and wait for unsolicited 0x99 kernel ready byte."""
@@ -253,7 +264,11 @@ class E78Flasher:
             self.log(f"  [execute] ignoring unexpected message: {resp.hex(' ')}")
         raise TimeoutError_("Timed out waiting for 0x99 kernel ready indication")
 
-    def boot_kernel(self, kernel_path: Path = DEFAULT_KERNEL_PATH) -> None:
+    def boot_kernel(
+        self,
+        kernel_path: Path = DEFAULT_KERNEL_PATH,
+        progress: Callable[[int, int], None] | None = None,
+    ) -> None:
         """Ensure KernelMPC5566 is running in SRAM (idempotent if already booted)."""
         self.tx.flush()
         if self.is_kernel_running():
@@ -285,11 +300,14 @@ class E78Flasher:
                 self.log("ECU appears to be already in stock bootloader (67 01 00 00).")
 
         self.log(f"Uploading {Path(kernel_path).name} ({len(kernel_bytes)} bytes) to 0x{KERNEL_LOAD_ADDR:08X}...")
-        self.upload_ram_bootloader(KERNEL_LOAD_ADDR, kernel_bytes)
+        self.upload_ram_bootloader(KERNEL_LOAD_ADDR, kernel_bytes, progress=progress)
         self.execute_ram(KERNEL_LOAD_ADDR)
 
     # ------------------------------------------------------- kernel services
-    def inventory(self) -> list[BlockInfo]:
+    def inventory(
+        self,
+        progress: Callable[[int, int], None] | None = None,
+    ) -> list[BlockInfo]:
         """Run routine FF00 and return all 28 physical flash block records + SHA-256 hashes."""
         self.tx.flush()
         self.tx.send(b"\x31\x01\xFF\x00")
@@ -311,6 +329,8 @@ class E78Flasher:
                 addr, length = struct.unpack(">II", resp[6:14])
                 digest = resp[14:46]
                 blocks[bid] = BlockInfo(bid, addr, length, digest)
+                if progress is not None:
+                    progress(len(blocks), expected_total)
             else:
                 self.log(f"  [inventory] ignoring unexpected message: {resp[:16].hex(' ')} ({len(resp)} B)")
 
@@ -399,7 +419,13 @@ class E78Flasher:
             self.log(f"  [erase] ignoring unexpected message: {resp.hex(' ')}")
         raise TimeoutError_(f"Erase block {block_id} timed out")
 
-    def write_block(self, block_id: int, address: int, data: bytes) -> None:
+    def write_block(
+        self,
+        block_id: int,
+        address: int,
+        data: bytes,
+        progress: Callable[[int, int], None] | None = None,
+    ) -> None:
         """Erase and program one complete physical flash block."""
         payload = mask_ecc_holes(address, data)
         if len(payload) % 8 != 0 or address % 8 != 0:
@@ -432,6 +458,8 @@ class E78Flasher:
                 raise ProtocolError(f"36 Download block {block_id} @0x{address + off:06X} failed: {r36.hex(' ')}")
             off += len(chunk)
             seq = (seq + 1) & 0xFF
+            if progress is not None:
+                progress(off, len(payload))
 
         exit_deadline = time.monotonic() + 15.0
         while True:
@@ -465,6 +493,7 @@ class E78Flasher:
         allow_bootloader: bool = False,
         min_vbatt_v: float = 11.8,
         dry_run: bool = False,
+        block_progress: Callable[[int, int, int], None] | None = None,
     ) -> list[int]:
         """Safely diff-flash only changed physical blocks and verify SHA-256 afterwards."""
         if len(image) != FLASH_SIZE:
@@ -507,7 +536,8 @@ class E78Flasher:
         for idx, (b, _) in enumerate(to_write, 1):
             self.log(f"[{idx}/{len(to_write)}] Erasing & programming block {b.block_id:2d} (0x{b.address:06X}, {b.length // 1024} KiB)...")
             t0 = time.monotonic()
-            self.write_block(b.block_id, b.address, image[b.address : b.address + b.length])
+            cb = (lambda d, t, _bid=b.block_id: block_progress(_bid, d, t)) if block_progress else None
+            self.write_block(b.block_id, b.address, image[b.address : b.address + b.length], progress=cb)
             dt = time.monotonic() - t0
             self.log(f"  Block {b.block_id:2d} done in {dt:.1f} s")
             written_ids.append(b.block_id)

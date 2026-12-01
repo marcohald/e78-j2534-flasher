@@ -6,6 +6,7 @@ Licensed under the GNU General Public License v3.0 (GPL-3.0). See LICENSE.
 from __future__ import annotations
 
 import hashlib
+import io
 import struct
 import sys
 import tempfile
@@ -14,6 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from e78flash.cli import _ProgressBar
 from e78flash.protocol import (
     FLASH_BLOCKS,
     FLASH_SIZE,
@@ -300,10 +302,12 @@ def test_full_mock_flow() -> None:
 
     # Synthetic ~33 KiB kernel binary (unaligned tail to test descending chunking)
     synth_kernel = bytes((i * 37 + 13) & 0xFF for i in range(33019))
+    kernel_prog: list[tuple[int, int]] = []
     with tempfile.TemporaryDirectory() as td:
         kpath = Path(td) / "Kernel-E78.bin"
         kpath.write_bytes(synth_kernel)
-        flasher.boot_kernel(kpath)
+        flasher.boot_kernel(kpath, progress=lambda d, t: kernel_prog.append((d, t)))
+    assert kernel_prog and kernel_prog[-1] == (len(synth_kernel), len(synth_kernel))
 
     assert mock.state == "KERNEL"
     assert bytes(mock.ram[0x14000 : 0x14000 + len(synth_kernel)]) == synth_kernel
@@ -314,8 +318,10 @@ def test_full_mock_flow() -> None:
     assert sh[0x1E0:0x1E8] == bytes.fromhex("FEEDFACECAFEBEEF")
 
     # Full 3 MiB dump + 28/28 SHA-256 verification
-    inv = flasher.inventory()
+    inv_prog: list[tuple[int, int]] = []
+    inv = flasher.inventory(progress=lambda d, t: inv_prog.append((d, t)))
     assert len(inv) == 28
+    assert inv_prog[-1] == (28, 28)
     dumped = flasher.read_flash(0, FLASH_SIZE)
     assert len(dumped) == FLASH_SIZE
     for b in inv:
@@ -359,8 +365,39 @@ def test_full_mock_flow() -> None:
     print("[PASS] test_full_mock_flow")
 
 
+def test_progress_bar() -> None:
+    buf = io.StringIO()
+    bar = _ProgressBar("Flash dump", unit="KiB", width=20, stream=buf)
+    bar.update(0, 1024 * 100)
+    bar.update(1024 * 50, 1024 * 100)
+    bar.update(1024 * 100, 1024 * 100)
+    bar.finish()
+    out = buf.getvalue()
+    assert "Flash dump" in out
+    assert "50.0%" in out
+    assert "100.0%" in out
+    assert "Done in" in out
+
+    # Also test TTY carriage-return mode
+    class FakeTty(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    tty = FakeTty()
+    tbar = _ProgressBar("Block hashes", unit="blocks", width=10, stream=tty)
+    tbar.update(14, 28)
+    tbar.update(28, 28)
+    tbar.finish()
+    tout = tty.getvalue()
+    assert "\r" in tout
+    assert "14/28 blocks" in tout
+    assert "28/28 blocks" in tout
+    print("[PASS] test_progress_bar")
+
+
 if __name__ == "__main__":
     test_seedkey()
     test_ecc_hole_masking()
+    test_progress_bar()
     test_full_mock_flow()
     print("ALL TESTS PASSED.")
