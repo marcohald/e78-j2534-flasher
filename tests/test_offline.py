@@ -37,8 +37,8 @@ class MockE78Transport:
     def __init__(self, initial_flash: bytes, seed: bytes = b"\x1A\x7C", vbatt_mv: int = 12600) -> None:
         self.flash = bytearray(initial_flash)
         self.shadow = bytearray(b"\xFF" * SHADOW_SIZE)
-        self.shadow[0x1E0:0x1E8] = bytes.fromhex("FEEDFACECAFEBEEF")
-        self.shadow[0x1E8:0x1EC] = bytes.fromhex("55AA55AA")
+        self.shadow[0x1D8:0x1E0] = bytes.fromhex("FEEDFACECAFEBEEF")
+        self.shadow[0x1E0:0x1E4] = bytes.fromhex("55AA55AA")
         self.seed = seed
         self.expected_key = e78_level1_key(seed)
         self._vbatt_mv = vbatt_mv
@@ -315,7 +315,8 @@ def test_full_mock_flow() -> None:
     # Shadow read
     sh = flasher.read_shadow()
     assert len(sh) == SHADOW_SIZE
-    assert sh[0x1E0:0x1E8] == bytes.fromhex("FEEDFACECAFEBEEF")
+    assert sh[0x1D8:0x1E0] == bytes.fromhex("FEEDFACECAFEBEEF")
+    assert sh[0x1E0:0x1E4] == bytes.fromhex("55AA55AA")
 
     # Full 3 MiB dump + 28/28 SHA-256 verification
     inv_prog: list[tuple[int, int]] = []

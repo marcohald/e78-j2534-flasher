@@ -105,11 +105,11 @@ class _ProgressBar:
 
 
 def _fmt_shadow_summary(shadow: bytes) -> str:
-    pwd = shadow[0x1E0:0x1E8]
-    nvsc = shadow[0x1E8:0x1EC]
+    pwd = shadow[0x1D8:0x1E0]
+    nvsc = shadow[0x1E0:0x1E4]
     return (
-        f"  Shadow 0x00FFFDE0 (NVPWD / BAM password): {pwd.hex(' ').upper()}\n"
-        f"  Shadow 0x00FFFDE8 (NVSC censorship word): {nvsc.hex(' ').upper()}"
+        f"  Shadow 0x00FFFDD8 (NVPWD / BAM password): {pwd.hex(' ').upper()}\n"
+        f"  Shadow 0x00FFFDE0 (NVSC censorship word): {nvsc.hex(' ').upper()}"
     )
 
 

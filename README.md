@@ -14,7 +14,7 @@ This project builds directly on the open-source research, SRAM kernel, and flash
 ## Features
 
 - **Full 3 MiB Internal Flash read & diff-write** (`0x000000..0x2FFFFF`) with per-block SHA-256 verification across all 28 physical MPC5566 flash blocks.
-- **1 KiB Shadow Flash dump** (`0x00FFFC00..0x00FFFFFF`), automatically displaying the 64-bit `NVPWD` / BAM censorship password (`0x00FFFDE0`) and `NVSC` censorship word (`0x00FFFDE8`).
+- **1 KiB Shadow Flash dump** (`0x00FFFC00..0x00FFFFFF`), automatically displaying the 64-bit `NVPWD` / BAM censorship password (`0x00FFFDD8`) and `NVSC` censorship control word (`0x00FFFDE0`).
 - **Both E78 Level 1 seed-key variants built in (pure Python, zero third-party packages):**
   - 2-byte GMLAN algorithm `0xDB` (earlier E78 ECUs, ~2011–2016)
   - 5-byte iterated SHA-256 + FIPS-197 AES-128-ECB (later E78 ECUs, ~2017+)
