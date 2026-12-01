@@ -19,10 +19,12 @@ from .protocol import (
     FLASH_BLOCKS,
     FLASH_SIZE,
     NVRAM_BLOCK_IDS,
+    SHADOW_SIZE,
     E78Flasher,
     hash_block,
+    verify_bam_password,
 )
-from .transport import E78IsoTpTransport
+from .transport import E78IsoTpTransport, TransportError
 
 KERNEL_RELEASE_API = "https://api.github.com/repos/FL0WL0W/KernelMPC5566/releases/latest"
 
@@ -148,7 +150,7 @@ def cmd_probe(args: argparse.Namespace) -> int:
         info = f.probe()
         print(f"Battery Voltage : {info['vbatt_v']:.2f} V")
         print(f"Kernel Running  : {info['kernel_running']}")
-        print(f"OSID (1A C9)    : {info['osid']}")
+        print(f"OSID (1A C1)    : {info['osid']}")
         print(f"VIN  (1A 90)    : {info['vin']}")
         print(f"Seed ({len(info['seed'])} B)      : {info['seed'].hex(' ').upper()}")
         if info["already_unlocked"]:
@@ -314,6 +316,68 @@ def cmd_write(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_bam_verify(args: argparse.Namespace) -> int:
+    if args.shadow:
+        shadow = Path(args.shadow).read_bytes()
+        if len(shadow) != SHADOW_SIZE:
+            print(f"ERROR: {args.shadow} is {len(shadow)} bytes (expected {SHADOW_SIZE} bytes)", file=sys.stderr)
+            return 2
+        password = shadow[0x1D8:0x1E0]
+        print(f"Loaded Shadow Flash: {args.shadow}")
+        print(_fmt_shadow_summary(shadow))
+    else:
+        cleaned = args.password.replace(" ", "").replace("-", "").replace(":", "")
+        try:
+            password = bytes.fromhex(cleaned)
+        except ValueError:
+            print(f"ERROR: Invalid hex password: {args.password!r}", file=sys.stderr)
+            return 2
+        if len(password) != 8:
+            print(f"ERROR: BAM password must be 8 bytes (16 hex chars), got {len(password)} bytes", file=sys.stderr)
+            return 2
+
+    if args.bam_baud == "auto":
+        bauds = [200000, 500000, 250000, 125000, 100000]
+    else:
+        bauds = [int(args.bam_baud)]
+
+    for baud in bauds:
+        print(f"\nTrying MPC5566 BAM FlexCAN @ {baud} bps...", flush=True)
+        try:
+            with E78IsoTpTransport(
+                rx_id=None,
+                baud=baud,
+                stmin_floor_ms=args.stmin_floor,
+                dll_path=args.dll,
+            ) as tr:
+                print(f"  Battery Voltage    : {tr.vbatt_mv() / 1000.0:.2f} V", flush=True)
+                responded, accepted = verify_bam_password(tr, password, timeout_ms=args.timeout_ms)
+                if accepted:
+                    print(
+                        f"\nSUCCESS: MPC5566 BAM ACCEPTED password {password.hex(' ').upper()} @ {baud} bps!\n"
+                        "Nothing was written to flash or executed. Power-cycle after removing boot resistor/bridge."
+                    )
+                    return 0
+                if responded:
+                    print(
+                        f"\nFAILED: BAM responded on 0x001 @ {baud} bps, but did NOT echo 0x002.\n"
+                        "Password was rejected (or the external watchdog reset the ECU mid-handshake).",
+                        file=sys.stderr,
+                    )
+                    return 1
+        except TransportError as exc:
+            print(f"  Skipping {baud} bps ({exc})")
+
+    print(
+        "\nNO BAM RESPONSE on any tested baud rate. Check that:\n"
+        "  1. Power was cycled AFTER connecting the E78 BAM boot resistor & bridge\n"
+        "  2. 12 V bench power + GND + CAN-H / CAN-L are connected\n"
+        "  3. The stock OS is NOT running (in BAM mode 0x7E0 stays silent)",
+        file=sys.stderr,
+    )
+    return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="python -m e78flash",
@@ -355,6 +419,21 @@ def build_parser() -> argparse.ArgumentParser:
     sw.add_argument("--save-shadow", default=None, help="Save pre-flash 1 KiB Shadow Flash to this path before writing")
     sw.add_argument("--yes", action="store_true", help="Actually perform flash erase & write (without --yes, only shows dry-run plan)")
     sw.set_defaults(func=cmd_write)
+
+    sb = sub.add_parser(
+        "bam-verify",
+        help="Non-destructively verify a 64-bit MPC5566 BAM FlexCAN password (requires ECU booted in BAM mode)",
+    )
+    src = sb.add_mutually_exclusive_group(required=True)
+    src.add_argument("--shadow", help="Path to 1 KiB .shadow.bin dump (reads NVPWD from 0x00FFFDD8)")
+    src.add_argument("--password", help="64-bit BAM password as 16 hex chars (e.g. FEEDFACECAFEBEEF)")
+    sb.add_argument(
+        "--bam-baud",
+        default="auto",
+        help="BAM FlexCAN baud rate in bps or 'auto' (default: auto, tries 200000 first)",
+    )
+    sb.add_argument("--timeout-ms", type=int, default=400, help="BAM frame echo timeout in ms (default: 400)")
+    sb.set_defaults(func=cmd_bam_verify)
 
     return p
 

@@ -26,6 +26,7 @@ from e78flash.protocol import (
     ProtocolError,
     hash_block,
     mask_ecc_holes,
+    verify_bam_password,
 )
 from e78flash.seedkey import aes128_encrypt_block, e78_level1_key
 from e78flash.transport import TimeoutError_
@@ -98,8 +99,8 @@ class MockE78Transport:
             return resp
 
     def _handle_app(self, sid: int, p: bytes) -> None:
-        if sid == 0x1A and p[1:] == b"\xC9":
-            self.rx_queue.append(b"\x5A\xC9" + struct.pack(">I", 12644082))
+        if sid == 0x1A and p[1:] in (b"\xC1", b"\xC9"):
+            self.rx_queue.append(bytes([0x5A, p[1]]) + struct.pack(">I", 12644082))
         elif sid == 0x1A and p[1:] == b"\x90":
             self.rx_queue.append(b"\x5A\x90" + b"1G1PE5SB5E7000001")
         elif sid == 0x23:
@@ -396,9 +397,44 @@ def test_progress_bar() -> None:
     print("[PASS] test_progress_bar")
 
 
+def test_bam_verify() -> None:
+    class MockBamTransport:
+        def __init__(self, expected_pwd: bytes) -> None:
+            self.expected_pwd = expected_pwd
+            self.unlocked = False
+            self.rx: deque[tuple[int, bytes]] = deque()
+
+        def flush(self) -> int:
+            self.rx.clear()
+            return 0
+
+        def raw_send(self, can_id: int, frame: bytes) -> None:
+            if can_id == 0x011:
+                self.unlocked = (frame == self.expected_pwd)
+                self.rx.append((0x001, frame))
+            elif can_id == 0x012 and self.unlocked:
+                self.rx.append((0x002, frame))
+
+        def raw_recv(self, can_id: int | None = None, timeout_ms: int = 400) -> tuple[int, bytes]:
+            while self.rx:
+                cid, data = self.rx.popleft()
+                if can_id is None or cid == can_id:
+                    return cid, data
+            raise TimeoutError_("mock bam timeout")
+
+    pwd = bytes.fromhex("FEEDFACECAFEBEEF")
+    ok_resp, ok_acc = verify_bam_password(MockBamTransport(pwd), pwd, log=lambda _: None)
+    assert ok_resp and ok_acc
+
+    bad_resp, bad_acc = verify_bam_password(MockBamTransport(pwd), bytes.fromhex("0011223344556677"), log=lambda _: None)
+    assert bad_resp and not bad_acc
+    print("[PASS] test_bam_verify")
+
+
 if __name__ == "__main__":
     test_seedkey()
     test_ecc_hole_masking()
     test_progress_bar()
+    test_bam_verify()
     test_full_mock_flow()
     print("ALL TESTS PASSED.")

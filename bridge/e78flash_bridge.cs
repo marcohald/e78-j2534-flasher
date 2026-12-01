@@ -15,12 +15,15 @@
 //   FLUSH                              -> OK FLUSH <dropped_frames>
 //   SEND <txId> <rxId> <hex...>        -> OK SEND  (or ERR <code> <msg>)
 //   RECV <rxId> <fcId> <timeoutMs>     -> RX <rxId> <hex...> \n OK RECV  (or ERR 9 recv)
+//   RAWTX <canId> <hex...>             -> OK RAWTX  (raw <=8 B CAN frame, no ISO-TP)
+//   RAWRX <canId|ANY> <timeoutMs>      -> RX <canId> <hex...> \n OK RAWRX  (or ERR 9 rawrx)
 //   QUIT                               -> OK BYE
 //
 // Build:
 //   .\build_bridge.ps1
 
 using System;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -73,6 +76,7 @@ class E78FlashBridge
 
     const int DATA_SIZE = 4128;
     const int CAN_FRAME = 8;
+    const int TX_BATCH = 4;
 
     [StructLayout(LayoutKind.Sequential)]
     struct PASSTHRU_MSG
@@ -95,6 +99,7 @@ class E78FlashBridge
     static readonly int _msgSize = Marshal.SizeOf(typeof(PASSTHRU_MSG));
     static readonly byte[] _zeroMsg = new byte[Marshal.SizeOf(typeof(PASSTHRU_MSG))];
     static IntPtr _txPtr = IntPtr.Zero;
+    static IntPtr _txBatchPtr = IntPtr.Zero;
     static IntPtr _rxPtr = IntPtr.Zero;
 
     static T Bind<T>(IntPtr hMod, string name) where T : class
@@ -222,9 +227,10 @@ class E78FlashBridge
         return sb.ToString();
     }
 
-    static int OpenChannel(uint baud, uint respId)
+    static int OpenChannel(uint baud, uint respId, bool acceptAll)
     {
         _txPtr = AllocMsg();
+        _txBatchPtr = Marshal.AllocHGlobal(_msgSize * TX_BATCH);
         _rxPtr = AllocMsg();
 
         int r = PassThruOpen(IntPtr.Zero, out _dev);
@@ -238,8 +244,8 @@ class E78FlashBridge
         IntPtr patMsg = AllocMsg();
         try
         {
-            PutMsg(maskMsg, 0xFFFFFFFFu, new byte[0], 0, 0);
-            PutMsg(patMsg, respId, new byte[0], 0, 0);
+            PutMsg(maskMsg, acceptAll ? 0x00000000u : 0xFFFFFFFFu, new byte[0], 0, 0);
+            PutMsg(patMsg, acceptAll ? 0x00000000u : respId, new byte[0], 0, 0);
             uint fid;
             int rf = PassThruStartMsgFilter(_chan, PASS_FILTER, maskMsg, patMsg, IntPtr.Zero, out fid);
             if (rf != 0) return rf;
@@ -250,6 +256,23 @@ class E78FlashBridge
             Marshal.FreeHGlobal(patMsg);
         }
         return 0;
+    }
+
+    static bool ReadRawFrame(bool anyId, uint expectedRxId, int timeoutMs, out uint gotId, out byte[] data)
+    {
+        gotId = 0;
+        data = new byte[0];
+        int start = Environment.TickCount;
+        while (true)
+        {
+            int rem = timeoutMs - unchecked(Environment.TickCount - start);
+            if (rem <= 0) return false;
+            uint n = 1;
+            int r = PassThruReadMsgs(_chan, _rxPtr, ref n, (uint)rem);
+            if (r != 0 || n == 0) return false;
+            if (!ParseMsg(_rxPtr, out gotId, out data)) continue;
+            if ((anyId || gotId == expectedRxId) && data.Length > 0) return true;
+        }
     }
 
     static int SendFrame(uint canId, byte[] frame)
@@ -276,13 +299,29 @@ class E78FlashBridge
         }
     }
 
-    static void SleepStMin(byte stmin)
+    static int StMinMicros(byte stmin)
     {
-        int ms = 0;
-        if (stmin > 0 && stmin <= 0x7F) ms = stmin;
-        else if (stmin >= 0xF1 && stmin <= 0xF9) ms = 1;
-        if (ms < _stminFloorMs) ms = _stminFloorMs;
-        if (ms > 0) Thread.Sleep(ms);
+        int us = 0;
+        if (stmin > 0 && stmin <= 0x7F) us = stmin * 1000;
+        else if (stmin >= 0xF1 && stmin <= 0xF9) us = (stmin - 0xF0) * 100;
+        int floorUs = _stminFloorMs * 1000;
+        return (us < floorUs) ? floorUs : us;
+    }
+
+    static void WaitMicros(int us)
+    {
+        if (us <= 0) return;
+        if (us >= 20000)
+        {
+            Thread.Sleep(us / 1000);
+            return;
+        }
+        long ticks = (long)(us * (Stopwatch.Frequency / 1000000.0));
+        long t0 = Stopwatch.GetTimestamp();
+        while ((Stopwatch.GetTimestamp() - t0) < ticks)
+        {
+            Thread.SpinWait(64);
+        }
     }
 
     static int RawSendIsoTp(uint txId, uint rxId, byte[] payload)
@@ -327,18 +366,46 @@ class E78FlashBridge
         }
 
         int sent = 6, seq = 1, inBlock = 0;
+        byte[] cf = new byte[CAN_FRAME];
         while (sent < total)
         {
-            SleepStMin(stmin);
-            byte[] cf = new byte[CAN_FRAME];
-            cf[0] = (byte)(0x20 | (seq & 0x0F));
-            int chunk = Math.Min(7, total - sent);
-            Array.Copy(payload, sent, cf, 1, chunk);
-            w = SendFrame(txId, cf);
-            if (w != 0) return w;
-            sent += chunk;
-            seq = (seq + 1) & 0x0F;
-            inBlock++;
+            int stUs = StMinMicros(stmin);
+            if (stUs == 0)
+            {
+                // Batch consecutive frames into a single PassThruWriteMsgs call
+                int maxFrames = TX_BATCH;
+                if (bs > 0) maxFrames = Math.Min(maxFrames, bs - inBlock);
+                int count = 0;
+                while (count < maxFrames && sent < total)
+                {
+                    Array.Clear(cf, 0, CAN_FRAME);
+                    cf[0] = (byte)(0x20 | (seq & 0x0F));
+                    int chunk = Math.Min(7, total - sent);
+                    Array.Copy(payload, sent, cf, 1, chunk);
+                    PutMsg(IntPtr.Add(_txBatchPtr, count * _msgSize), txId, cf, 0, CAN_FRAME);
+                    sent += chunk;
+                    seq = (seq + 1) & 0x0F;
+                    inBlock++;
+                    count++;
+                }
+                uint n = (uint)count;
+                w = PassThruWriteMsgs(_chan, _txBatchPtr, ref n, 2000);
+                if (w != 0) return w;
+                if (sent < total) WaitMicros(500);
+            }
+            else
+            {
+                WaitMicros(stUs);
+                Array.Clear(cf, 0, CAN_FRAME);
+                cf[0] = (byte)(0x20 | (seq & 0x0F));
+                int chunk = Math.Min(7, total - sent);
+                Array.Copy(payload, sent, cf, 1, chunk);
+                w = SendFrame(txId, cf);
+                if (w != 0) return w;
+                sent += chunk;
+                seq = (seq + 1) & 0x0F;
+                inBlock++;
+            }
 
             if (bs > 0 && inBlock >= bs && sent < total)
             {
@@ -436,11 +503,17 @@ class E78FlashBridge
     {
         uint baud = 500000;
         uint respId = 0x7E8;
+        bool acceptAll = false;
         string dllPath = null;
         foreach (string a in args)
         {
             if (a.StartsWith("--baud=")) baud = uint.Parse(a.Substring(7), CultureInfo.InvariantCulture);
-            else if (a.StartsWith("--rxid=")) respId = uint.Parse(a.Substring(7), NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+            else if (a.StartsWith("--rxid="))
+            {
+                string v = a.Substring(7);
+                if (v.Equals("ANY", StringComparison.OrdinalIgnoreCase)) acceptAll = true;
+                else respId = uint.Parse(v, NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+            }
             else if (a.StartsWith("--stmin-floor=")) _stminFloorMs = int.Parse(a.Substring(14), CultureInfo.InvariantCulture);
             else if (a.StartsWith("--dll=")) dllPath = a.Substring(6);
         }
@@ -455,7 +528,7 @@ class E78FlashBridge
             return 3;
         }
 
-        int r = OpenChannel(baud, respId);
+        int r = OpenChannel(baud, respId, acceptAll);
         if (r != 0) { Err(r, "open/connect"); return 2; }
         SayNow("OK OPEN " + _chan);
 
@@ -513,6 +586,42 @@ class E78FlashBridge
                     int rr = RawRecvIsoTp(rxId, fcId, timeoutMs);
                     if (rr != 0) Err(rr, "recv");
                     else SayNow("OK RECV");
+                }
+                catch (Exception ex) { Err(-1, ex.Message); }
+            }
+            else if (cmd.Equals("RAWTX", StringComparison.OrdinalIgnoreCase))
+            {
+                string[] parts = rest.Split(new char[] { ' ' }, 2, StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length < 2) { Err(-1, "bad rawtx args"); continue; }
+                try
+                {
+                    uint txId = uint.Parse(parts[0], NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+                    byte[] frame = ParseHex(parts[1]);
+                    if (frame.Length > 8) { Err(-2, "raw frame > 8 bytes"); continue; }
+                    int sr = SendFrame(txId, frame);
+                    if (sr != 0) Err(sr, "rawtx");
+                    else SayNow("OK RAWTX");
+                }
+                catch (Exception ex) { Err(-1, ex.Message); }
+            }
+            else if (cmd.Equals("RAWRX", StringComparison.OrdinalIgnoreCase))
+            {
+                string[] parts = rest.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length < 2) { Err(-1, "bad rawrx args"); continue; }
+                try
+                {
+                    bool anyId = parts[0].Equals("ANY", StringComparison.OrdinalIgnoreCase);
+                    uint rxId = anyId ? 0u : uint.Parse(parts[0], NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+                    int timeoutMs = int.Parse(parts[1], CultureInfo.InvariantCulture);
+                    uint gotId;
+                    byte[] data;
+                    if (!ReadRawFrame(anyId, rxId, timeoutMs, out gotId, out data))
+                        Err(9, "rawrx");
+                    else
+                    {
+                        Say("RX " + gotId.ToString("X") + " " + ToHex(data, 0, data.Length));
+                        SayNow("OK RAWRX");
+                    }
                 }
                 catch (Exception ex) { Err(-1, ex.Message); }
             }

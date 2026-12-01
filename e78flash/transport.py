@@ -26,7 +26,7 @@ class E78IsoTpTransport:
         self,
         bridge_dir: Path | None = None,
         tx_id: int = 0x7E0,
-        rx_id: int = 0x7E8,
+        rx_id: int | None = 0x7E8,
         baud: int = 500000,
         stmin_floor_ms: int = 0,
         dll_path: str | None = None,
@@ -42,10 +42,11 @@ class E78IsoTpTransport:
         self.tx_id = tx_id
         self.rx_id = rx_id
         cflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        rx_arg = "ANY" if rx_id is None else f"{rx_id:X}"
         args = [
             str(exe),
             f"--baud={baud}",
-            f"--rxid={rx_id:X}",
+            f"--rxid={rx_arg}",
             f"--stmin-floor={stmin_floor_ms}",
         ]
         if dll_path:
@@ -95,6 +96,8 @@ class E78IsoTpTransport:
         return int(line.split()[2])
 
     def send(self, payload: bytes) -> None:
+        if self.rx_id is None:
+            raise ValueError("ISO-TP send requires a specific rx_id")
         if not payload or len(payload) > 4095:
             raise ValueError(f"Invalid ISO-TP payload size: {len(payload)}")
         self._cmd(f"SEND {self.tx_id:X} {self.rx_id:X} " + payload.hex(" ").upper())
@@ -106,6 +109,8 @@ class E78IsoTpTransport:
         raise TransportError(f"ISO-TP TX failed: {line!r}")
 
     def recv(self, timeout_ms: int = 1000) -> bytes:
+        if self.rx_id is None:
+            raise ValueError("ISO-TP recv requires a specific rx_id")
         self._cmd(f"RECV {self.rx_id:X} {self.tx_id:X} {int(timeout_ms)}")
         payload: bytes | None = None
         while True:
@@ -121,6 +126,36 @@ class E78IsoTpTransport:
             if line.startswith("ERR 9"):
                 raise TimeoutError_(f"ISO-TP RX timeout ({timeout_ms} ms)")
             raise TransportError(f"ISO-TP RX failed: {line!r}")
+
+    def raw_send(self, can_id: int, frame: bytes) -> None:
+        """Send one raw CAN frame (<= 8 bytes, no ISO-TP framing)."""
+        if not frame or len(frame) > 8:
+            raise ValueError(f"Raw CAN frame must be 1..8 bytes, got {len(frame)}")
+        self._cmd(f"RAWTX {can_id:X} " + frame.hex(" ").upper())
+        line = self._readline()
+        if line != "OK RAWTX":
+            raise TransportError(f"Raw CAN TX failed: {line!r}")
+
+    def raw_recv(self, can_id: int | None = None, timeout_ms: int = 400) -> tuple[int, bytes]:
+        """Receive one raw CAN frame (matching ``can_id`` or any ID if None)."""
+        target = "ANY" if can_id is None else f"{can_id:X}"
+        self._cmd(f"RAWRX {target} {int(timeout_ms)}")
+        got_id: int | None = None
+        payload: bytes | None = None
+        while True:
+            line = self._readline()
+            if line == "OK RAWRX":
+                if got_id is None or payload is None:
+                    raise TransportError("Bridge returned OK RAWRX with no RX frame")
+                return got_id, payload
+            if line.startswith("RX "):
+                _, cid_s, *hex_bytes = line.split(" ")
+                got_id = int(cid_s, 16)
+                payload = bytes.fromhex("".join(hex_bytes))
+                continue
+            if line.startswith("ERR 9"):
+                raise TimeoutError_(f"Raw CAN RX timeout ({timeout_ms} ms)")
+            raise TransportError(f"Raw CAN RX failed: {line!r}")
 
     def request(self, payload: bytes, timeout_ms: int = 1000, wait_pending: bool = True) -> bytes:
         """Send one ISO-TP request and return the final ISO-TP response.

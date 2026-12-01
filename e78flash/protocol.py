@@ -78,6 +78,44 @@ def hash_block(block_addr: int, data: bytes) -> bytes:
     return hashlib.sha256(mask_ecc_holes(block_addr, data)).digest()
 
 
+def verify_bam_password(
+    transport: E78IsoTpTransport,
+    password: bytes,
+    timeout_ms: int = 400,
+    log: Callable[[str], None] = print,
+) -> tuple[bool, bool]:
+    """Non-destructively verify a 64-bit MPC5566 BAM FlexCAN password.
+
+    Sends CAN ID 0x011 (8-byte NVPWD) and checks for the 0x001 echo, then sends
+    CAN ID 0x012 (SRAM 0x40000000, len 8, VLE=0) and checks for the 0x002 echo.
+    MPC5566 BAM always echoes 0x001, but ONLY echoes 0x002 if the password is
+    accepted. No 0x013 payload is sent and nothing executes or touches flash.
+
+    Returns ``(bam_responded, password_accepted)``.
+    """
+    if len(password) != 8:
+        raise ValueError(f"BAM password must be 8 bytes, got {len(password)}")
+
+    transport.flush()
+    transport.raw_send(0x011, password)
+    log(f"  TX 0x011 (NVPWD)   : {password.hex(' ').upper()}")
+    try:
+        cid, echo1 = transport.raw_recv(0x001, timeout_ms=timeout_ms)
+    except TimeoutError_:
+        return False, False
+    log(f"  RX 0x{cid:03X} (echo)    : {echo1.hex(' ').upper()}")
+
+    probe_hdr = b"\x40\x00\x00\x00\x00\x00\x00\x08"
+    transport.raw_send(0x012, probe_hdr)
+    log(f"  TX 0x012 (addr/len): {probe_hdr.hex(' ').upper()}")
+    try:
+        cid2, echo2 = transport.raw_recv(0x002, timeout_ms=timeout_ms)
+    except TimeoutError_:
+        return True, False
+    log(f"  RX 0x{cid2:03X} (ACCEPTED): {echo2.hex(' ').upper()}")
+    return True, echo2 == probe_hdr
+
+
 class E78Flasher:
     """Drives stock E78 bootloader unlock + KernelMPC5566 full flash operations."""
 
@@ -90,13 +128,14 @@ class E78Flasher:
         return self.tx.vbatt_mv() / 1000.0
 
     def read_osid(self) -> int | None:
-        """Read GM OSID via GMLAN 1A C9 (returns None if not in stock app)."""
-        try:
-            resp = self.tx.request(b"\x1A\xC9", timeout_ms=500)
-        except TimeoutError_:
-            return None
-        if len(resp) >= 6 and resp[0] == 0x5A and resp[1] == 0xC9:
-            return struct.unpack(">I", resp[2:6])[0]
+        """Read GM SEG0 OSID via GMLAN 1A C1 (fallback 1A C9; returns None if not in stock app)."""
+        for did in (0xC1, 0xC9):
+            try:
+                resp = self.tx.request(bytes([0x1A, did]), timeout_ms=500)
+            except TimeoutError_:
+                return None
+            if len(resp) >= 6 and resp[0] == 0x5A and resp[1] == did:
+                return struct.unpack(">I", resp[2:6])[0]
         return None
 
     def read_vin(self) -> str | None:
@@ -445,8 +484,18 @@ class E78Flasher:
             chunk = payload[off : off + chunk_size]
             pkt = bytes([0x36, seq]) + chunk
             busy_retries = 0
+            timeout_retries = 0
             while True:
-                r36 = self.tx.request(pkt, timeout_ms=5000)
+                try:
+                    r36 = self.tx.request(pkt, timeout_ms=5000)
+                except TimeoutError_:
+                    timeout_retries += 1
+                    if timeout_retries > 3:
+                        raise
+                    self.log(f"  [write] timeout on block {block_id} seq=0x{seq:02X}, retrying ({timeout_retries}/3)...")
+                    self.tx.flush()
+                    time.sleep(0.1)
+                    continue
                 if len(r36) >= 2 and r36[0] == 0x76 and r36[1] == seq:
                     break
                 if len(r36) >= 3 and r36[0] == 0x7F and r36[1] == 0x36 and r36[2] == 0x21:

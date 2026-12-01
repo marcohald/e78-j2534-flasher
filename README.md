@@ -122,6 +122,25 @@ Full ECU clone (also overwrites NVRAM/immobilizer blocks 0 & 3; still protects b
 python -m e78flash write donor-source.bin --clone-nvram --save-shadow donor-before.shadow.bin --yes
 ```
 
+### 7. Optional: Verify 64-bit BAM Recovery Password (`bam-verify`)
+
+If your ECU is opened and wired into **MPC5566 BAM (Boot Assist Module) FlexCAN serial boot mode** (boot resistor + bridge per your E78 hardware diagram), you can non-destructively verify that the 64-bit `NVPWD` password dumped from Shadow Flash (`0x00FFFDD8`) is actually accepted by the MPC5566 silicon ROM:
+
+1. **Power OFF** the ECU, place your E78 BAM boot resistor (typically `200 Ω` on `RSTCFG`/`BOOTCFG`) and bridge, then **power ON** 12 V bench power + CAN-H / CAN-L.
+2. Run `bam-verify` using either your saved `.shadow.bin` file or the 16-hex-char password directly:
+
+```powershell
+python -m e78flash bam-verify --shadow backup-ecu.shadow.bin
+# or:
+python -m e78flash bam-verify --password FEEDFACECAFEBEEF
+```
+
+**How it works (100% read-only / zero flash risk):**
+- Connects over raw CAN at `200 kbps` (MPC5566 BAM FlexCAN rate on an 8 MHz crystal, `f_osc / 40`, with automatic fallback across `500 / 250 / 125 / 100 kbps`).
+- Sends CAN ID `0x011` with the 8-byte `NVPWD` password and checks for the `0x001` echo.
+- Sends CAN ID `0x012` with a probe SRAM header (`40 00 00 00 00 00 00 08`) and checks for the `0x002` echo. MPC5566 BAM **always** echoes `0x001`, but **only** echoes `0x002` if the password matches silicon `NVPWD`. No `0x013` code payload is sent and nothing executes or touches flash.
+- **Power OFF**, remove the resistor and bridge, and power back ON to return to normal operation.
+
 ## MPC5566 Physical Flash Block Map (3 MiB)
 
 | Block ID | Address Range | Size | Region | Default `write` Policy |
