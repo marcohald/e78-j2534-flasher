@@ -94,7 +94,7 @@ This unlocks Level 1 security, uploads `Kernel-E78.bin` to SRAM (`0x40014000`), 
 - `backup-ecu.shadow.bin` (1 KiB Shadow Flash, including BAM password `NVPWD`)
 - `backup-ecu.bin` (3 MiB internal flash), verified against all 28 on-ECU SHA-256 block hashes.
 
-> **Tip:** Power-cycle the ECU after dumping or flashing to exit the volatile SRAM kernel and return to normal application mode.
+> **Tip:** Pass `--reset` to `dump` or `write` (or run `python -m e78flash reset` afterwards) to exit the volatile SRAM kernel via `10 02` and software-reboot cleanly back into normal application mode via GMLAN `0x20` — no fuse pull or battery disconnect needed.
 
 ### 6. Diff and flash a 3 MiB image
 
@@ -110,16 +110,22 @@ Preview the flash plan (dry-run — erases and writes nothing):
 python -m e78flash write modified.bin
 ```
 
-Flash only changed calibration & OS blocks (leaves bootloader blocks 1–2 and NVRAM/immobilizer blocks 0 & 3 untouched):
+Flash only changed calibration & OS blocks (leaves bootloader blocks 1–2 and NVRAM/immobilizer blocks 0 & 3 untouched) and automatically reboot back to normal OS:
 
 ```powershell
-python -m e78flash write modified.bin --save-shadow pre-flash.shadow.bin --yes
+python -m e78flash write modified.bin --save-shadow pre-flash.shadow.bin --reset --yes
 ```
 
 Full ECU clone (also overwrites NVRAM/immobilizer blocks 0 & 3; still protects bootloader blocks 1–2):
 
 ```powershell
-python -m e78flash write donor-source.bin --clone-nvram --save-shadow donor-before.shadow.bin --yes
+python -m e78flash write donor-source.bin --clone-nvram --save-shadow donor-before.shadow.bin --reset --yes
+```
+
+Or reboot back to normal OS manually at any time:
+
+```powershell
+python -m e78flash reset
 ```
 
 ### 7. Optional: Verify 64-bit BAM Recovery Password (`bam-verify`)

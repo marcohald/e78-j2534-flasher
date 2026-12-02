@@ -147,11 +147,18 @@ class MockE78Transport:
             assert self.bl_received_len == self.bl_expected_len
             self.state = "KERNEL"
             self.rx_queue.append(b"\x99")
+        elif sid == 0x20:
+            self.state = "APP"
+            self.unlocked = False
+            # Bootloader resets immediately without reply
         else:
             self.rx_queue.append(bytes([0x7F, sid, 0x11]))
 
     def _handle_kernel(self, sid: int, p: bytes) -> None:
-        if sid == 0x23 and p[1] == 0x44:
+        if sid == 0x10 and p == b"\x10\x02":
+            self.state = "BOOTLOADER"
+            self.rx_queue.append(b"\x50")
+        elif sid == 0x23 and p[1] == 0x44:
             addr, length = struct.unpack(">II", p[2:10])
             if addr == SHADOW_ADDR and length == SHADOW_SIZE:
                 self.rx_queue.append(b"\x63" + bytes(self.shadow))
@@ -363,6 +370,11 @@ def test_full_mock_flow() -> None:
     assert bytes(mock.flash[0x000100:0x000110]) == b"\xEE" * 16
     assert bytes(mock.flash[0x01C100:0x01C110]) == b"\xCC" * 16
     assert bytes(mock.flash[0x004100:0x004110]) == bytes(orig_img[0x004100:0x004110])
+
+    # Software reset from Kernel -> stock bootloader (10 02) -> normal APP (20)
+    osid_after = flasher.reset_ecu(wait_boot_s=2.0)
+    assert mock.state == "APP"
+    assert osid_after == 12644082
 
     print("[PASS] test_full_mock_flow")
 

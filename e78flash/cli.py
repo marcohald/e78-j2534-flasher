@@ -220,7 +220,10 @@ def cmd_dump(args: argparse.Namespace) -> int:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_bytes(data)
         print(f"28/28 block SHA-256 hashes verified OK! Saved full dump -> {out_path}", flush=True)
-        print("Power-cycle the ECU to exit SRAM kernel and return to normal mode.", flush=True)
+        if args.reset:
+            f.reset_ecu()
+        else:
+            print("Run `python -m e78flash reset` or power-cycle the ECU to exit SRAM kernel.", flush=True)
     return 0
 
 
@@ -313,6 +316,22 @@ def cmd_write(args: argparse.Namespace) -> int:
         finally:
             for bar in active_bars.values():
                 bar.finish()
+
+        if args.reset and not dry_run:
+            f.reset_ecu()
+    return 0
+
+
+def cmd_reset(args: argparse.Namespace) -> int:
+    with _open_transport(args) as tr:
+        f = E78Flasher(tr)
+        print(f"Battery Voltage: {f.vbatt_v():.2f} V", flush=True)
+        osid = f.reset_ecu()
+        if osid is None:
+            return 1
+        vin = f.read_vin()
+        if vin:
+            print(f"VIN (1A 90)    : {vin}")
     return 0
 
 
@@ -403,6 +422,7 @@ def build_parser() -> argparse.ArgumentParser:
     sd = sub.add_parser("dump", help="Boot kernel, dump 1 KiB Shadow Flash + full 3 MiB flash with SHA-256 verify")
     sd.add_argument("output", help="Output path for 3 MiB .bin dump")
     sd.add_argument("--shadow", default=None, help="Output path for 1 KiB Shadow Flash (default: <output>.shadow.bin)")
+    sd.add_argument("--reset", action="store_true", help="Exit kernel and software-reboot ECU to normal OS after dump")
     sd.set_defaults(func=cmd_dump)
 
     sf = sub.add_parser("diff", help="Boot kernel and compare a 3 MiB .bin against live ECU block SHA-256 hashes")
@@ -417,8 +437,12 @@ def build_parser() -> argparse.ArgumentParser:
     sw.add_argument("--min-vbatt", type=float, default=11.8, help="Minimum battery voltage in V (default: 11.8)")
     sw.add_argument("--ignore-vbatt", action="store_true", help="Skip minimum battery voltage check")
     sw.add_argument("--save-shadow", default=None, help="Save pre-flash 1 KiB Shadow Flash to this path before writing")
+    sw.add_argument("--reset", action="store_true", help="Exit kernel and software-reboot ECU to normal OS after flashing")
     sw.add_argument("--yes", action="store_true", help="Actually perform flash erase & write (without --yes, only shows dry-run plan)")
     sw.set_defaults(func=cmd_write)
+
+    sr = sub.add_parser("reset", help="Exit KernelMPC5566 (10 02) and software-reboot ECU into normal OS (GMLAN 0x20)")
+    sr.set_defaults(func=cmd_reset)
 
     sb = sub.add_parser(
         "bam-verify",

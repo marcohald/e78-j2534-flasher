@@ -604,5 +604,40 @@ class E78Flasher:
         if mismatches:
             raise ProtocolError(f"Post-write SHA-256 verification FAILED on blocks: {mismatches}")
 
-        self.log(f"ALL {len(written_ids)} written block(s) verified OK! Power-cycle the ECU to boot normal firmware.")
+        self.log(f"ALL {len(written_ids)} written block(s) verified OK! Power-cycle or run `reset` to boot normal firmware.")
         return written_ids
+
+    def reset_ecu(self, wait_boot_s: float = 3.0) -> int | None:
+        """Exit KernelMPC5566 (if active) via 10 02 and reboot to normal OS via GMLAN 0x20.
+
+        Returns the booted application's OSID (1A C1/C9) if it answers within
+        ``wait_boot_s``, or ``None`` if the ECU did not respond yet.
+        """
+        self.tx.flush()
+        if self.is_kernel_running():
+            self.log("Exiting KernelMPC5566 to stock bootloader (10 02)...")
+            r10 = self.tx.request(b"\x10\x02", timeout_ms=1000)
+            if not r10 or r10[0] != 0x50:
+                raise ProtocolError(f"Kernel exit 10 02 failed: {r10.hex(' ')}")
+            time.sleep(0.3)
+            self.tx.flush()
+
+        self.log("Sending GMLAN ReturnToNormalMode (0x20) to reboot ECU...")
+        try:
+            r20 = self.tx.request(b"\x20", timeout_ms=600)
+            if r20 and r20[0] == 0x7F:
+                raise ProtocolError(f"GMLAN 0x20 rejected: {r20.hex(' ')}")
+        except TimeoutError_:
+            pass  # Expected: stock bootloader resets immediately without replying
+
+        deadline = time.monotonic() + wait_boot_s
+        time.sleep(0.8)
+        while time.monotonic() < deadline:
+            self.tx.flush()
+            osid = self.read_osid()
+            if osid is not None:
+                self.log(f"ECU rebooted into normal application (OSID {osid}).")
+                return osid
+            time.sleep(0.25)
+        self.log("Reset sent, but application OS did not answer yet (try a key-cycle if needed).")
+        return None
